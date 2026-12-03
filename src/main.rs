@@ -724,6 +724,15 @@ async fn main() -> Result<()> {
 
     let mut handles = vec![];
     let mut abort_handles = vec![];
+    // Hoist the global --ws-url patch BEFORE global_config is cloned: the
+    // account loop used to patch config.ws_url after cloning the runner's
+    // global_config, so wait/call runners never saw it and fell back to UDP
+    // transport (wss:// targets silently dialled plain UDP to the resolved
+    // domain). Account-level transport/transport_ws_url in a config file was
+    // unaffected — only the CLI --ws-url path was broken.
+    if let Some(ws_url) = &args.ws_url {
+        config.ws_url = Some(ws_url.clone());
+    }
     let global_config = config.clone();
     let shared_stats = Arc::new(CallStats::new());
     let cancel_token = CancellationToken::new();
@@ -781,11 +790,8 @@ async fn main() -> Result<()> {
             account.webrtc_enabled = Some(true);
         }
 
-        if let Some(ws_url) = &args.ws_url {
-            if config.ws_url.as_deref() != Some(ws_url.as_str()) {
-                config.ws_url = Some(ws_url.clone());
-            }
-        }
+        // config.ws_url is patched once before the loop (see hoisted block);
+        // keep this guard only for config-file runs where it may differ.
 
         if let Some(nack) = nack_override {
             account.nack_enabled = Some(nack);

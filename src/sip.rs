@@ -1156,13 +1156,22 @@ impl SipBot {
                 self.account.username, ws_url
             );
 
-            // Set proxy so registration & invites use WebSocket transport
+            // Set proxy so registration & invites use WebSocket transport.
+            // Default ports (443/80) are OMITTED: a ":443" in the Request-URI
+            // leaks into the REGISTER To header and the digest realm, making
+            // the locator identity "user@realm:443" — the dialplan then looks
+            // up "user@realm" (no port) and never finds the registration.
             let transport_param = if transport == Transport::Wss {
                 "wss"
             } else {
                 "ws"
             };
-            self.account.proxy = Some(format!("{}:{};transport={}", host, port, transport_param));
+            let default_port = if transport == Transport::Wss { 443 } else { 80 };
+            self.account.proxy = Some(if port == default_port {
+                format!("{};transport={}", host, transport_param)
+            } else {
+                format!("{}:{};transport={}", host, port, transport_param)
+            });
 
             // WS transport implies WebRTC mode
             self.account.webrtc_enabled = Some(true);
@@ -1274,6 +1283,27 @@ impl SipBot {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // WS/WSS: mirror browser UAs (JsSIP) — pin Contact to user@realm with
+        // no port, so the registrar's locator identity (user@realm) matches
+        // the dialplan's INVITE lookup key. A Contact carrying a port
+        // (:443/:8443) yields identity user@realm:port, which then can't be
+        // found when a caller dials user@realm — the callee INVITE never
+        // reaches the WS connection and the call dies with 408.
+        if uses_ws {
+            let username = self.account.username.clone();
+            let contact_str = format!("sip:{}@{}", username, self.account.domain);
+            if let Ok(contact_uri) = rsipstack::rsip::Uri::try_from(contact_str.as_str()) {
+                if let Some(ref mut reg) = self.registration {
+                    reg.contact = Some(rsipstack::rsip::typed::Contact {
+                        display_name: None,
+                        uri: contact_uri,
+                        params: vec![rsipstack::rsip::Param::Transport(rsipstack::rsip::Transport::Ws)],
+                    });
+                    info!("[{}] Registration contact pinned (ws): {}", username, contact_str);
                 }
             }
         }
