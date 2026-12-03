@@ -17,7 +17,7 @@ use rustrtc::media::track::{MediaStreamTrack, SampleStreamSource, sample_track};
 use rustrtc::peer_connection::{
     PeerConnection, PeerConnectionEvent, RtpCodecParameters, RtpSenderBuilder, TransceiverDirection,
 };
-use rustrtc::rtp::RtcpPacket;
+use rustrtc::rtp::{RtpHeader, RtpPacket, RtcpPacket};
 use rustrtc::sdp::{SdpType, SessionDescription};
 use rustrtc::transports::ice::stun::random_u32;
 use std::io::Cursor;
@@ -381,60 +381,42 @@ fn session_rtp_ts_mark(state: &Arc<std::sync::Mutex<Option<(u32, std::time::Inst
     *state.lock().unwrap() = Some((ts, std::time::Instant::now()));
 }
 
-/// Read the current locally generated RTP timeline *without* advancing it by
-/// wall-clock elapsed time.
+/// Build the RFC 4733 start/end telephone-event packets for a single digit.
 ///
-/// The playback paths mark the state with the timestamp of the **next** audio
-/// frame right after enqueuing the current one (see `play_*`). So the marked
-/// value already sits on the audio grid one frame ahead. `send_dtmf` must use
-/// that value as-is: adding the elapsed time again (as
-/// [`session_rtp_ts_start`] does for a *new* playback session) pushes the
-/// telephone-event timestamp past the next audio packet. Wireshark then sees
-/// the timestamp step backwards on the first audio packet after the DTMF
-/// burst (RFC 3550 receivers log the same glitch).
-fn session_rtp_ts_peek(state: &Arc<std::sync::Mutex<Option<(u32, std::time::Instant)>>>) -> u32 {
-    match *state.lock().unwrap() {
-        Some((ts, _)) => ts,
-        None => random_u32(),
-    }
-}
-
-/// Build the RFC 4733 start/end telephone-event frames for a single digit.
-///
-/// Both packets carry the *same* RTP timestamp `ts` (RFC 4733 §2.5) taken
-/// from the audio stream's timeline, so rustrtc's per-stream timestamp-offset
-/// state machine does not mistake them for a source switch. The end packet's
-/// `duration` field is expressed in event-clock ticks (60 ms by default).
-fn build_dtmf_frames(event: u8, pt: u8, clock_rate: u32, ts: u32) -> (AudioFrame, AudioFrame) {
+/// Both packets carry the *same* RTP timestamp `ts` (RFC 4733 §2.5) — the
+/// caller takes it from the sender's outbound timeline so the event continues
+/// the audio clock that rustrtc actually puts on the wire (since 0.6.7 the
+/// sample path's `write_frame` overwrites sample timestamps, so DTMF must go
+/// out through `send_raw_rtp` + `write_control`, which keep this value).
+/// Wire sequence numbers and the SSRC are assigned later by
+/// [`rustrtc::rtp_timeline::OutboundTimeline::write_control`]; only the start
+/// packet sets the marker bit. The end packet's `duration` field is expressed
+/// in event-clock ticks (60 ms by default).
+fn build_dtmf_frames(event: u8, pt: u8, clock_rate: u32, ts: u32) -> (RtpPacket, RtpPacket) {
     let clock_rate = clock_rate.max(1);
     let end_duration: u16 = (clock_rate / 1000 * 60).min(u16::MAX as u32) as u16;
 
-    let start = AudioFrame {
-        rtp_timestamp: ts,
-        data: Bytes::copy_from_slice(&dtmf::encode_dtmf(dtmf::DtmfEvent {
+    let mut start = RtpPacket::new(
+        RtpHeader::new(pt, 0, ts, 0),
+        dtmf::encode_dtmf(dtmf::DtmfEvent {
             event,
             end: false,
             volume: 10,
             duration: 0,
-        })),
-        clock_rate,
-        payload_type: Some(pt),
-        marker: true,
-        ..Default::default()
-    };
-    let end = AudioFrame {
-        rtp_timestamp: ts,
-        data: Bytes::copy_from_slice(&dtmf::encode_dtmf(dtmf::DtmfEvent {
+        })
+        .to_vec(),
+    );
+    start.header.marker = true;
+    let end = RtpPacket::new(
+        RtpHeader::new(pt, 0, ts, 0),
+        dtmf::encode_dtmf(dtmf::DtmfEvent {
             event,
             end: true,
             volume: 10,
             duration: end_duration,
-        })),
-        clock_rate,
-        payload_type: Some(pt),
-        marker: false,
-        ..Default::default()
-    };
+        })
+        .to_vec(),
+    );
     (start, end)
 }
 
@@ -918,18 +900,43 @@ impl MediaSession {
             .telephone_event_clock_rate
             .load(Ordering::Relaxed)
             .max(1);
-        // Peek (don't advance by elapsed) so the event timestamp lands on the
-        // audio grid instead of overshooting the next audio packet. See
-        // `session_rtp_ts_peek`.
-        let ts = session_rtp_ts_peek(&self.rtp_ts_state);
 
-        let (start_frame, end_frame) = build_dtmf_frames(event, pt, clock_rate, ts);
-        self.audio_source.send(MediaSample::Audio(start_frame))?;
-        self.audio_source.send(MediaSample::Audio(end_frame))?;
+        // rustrtc >= 0.6.7 owns the wire timestamp of generated audio (the
+        // sample path's write_frame overwrites whatever a sample carries), so
+        // DTMF no longer travels the sample queue: it goes out via
+        // send_raw_rtp + write_control (the documented RFC 4733 escape
+        // hatch). The event timestamp is read straight from the sender's
+        // outbound timeline — the extrapolated audio clock "now" — so the
+        // event continues the wire timeline instead of the locally tracked
+        // rtp_ts_state grid, which no longer matches what rustrtc transmits.
+        let sender = self
+            .pc
+            .get_transceivers()
+            .first()
+            .and_then(|t| t.sender())
+            .context("no audio sender for DTMF")?;
+        let timeline = sender.timeline();
+        // `timestamp()` extrapolates the wire audio clock to "now" — it can sit
+        // slightly *past* the grid slot the next paced audio frame will take
+        // (scheduling jitter pushes the extrapolation beyond one ptime). Going
+        // back one ptime keeps the event timestamp inside the
+        // [previous, next] audio grid window: never ahead of the next frame
+        // (which would read as a backwards step in RFC 3550 analysis), never
+        // more than one ptime behind the previous frame.
+        let ptime_ticks = clock_rate / 50; // 20 ms
+        let ts = timeline.timestamp().wrapping_sub(ptime_ticks);
 
-        // Advance the shared timeline so later DTMF / sessions continue from
-        // this event instead of replaying the same timestamp.
-        session_rtp_ts_mark(&self.rtp_ts_state, ts);
+        let (mut start, mut end) = build_dtmf_frames(event, pt, clock_rate, ts);
+        // write_control allocates consecutive wire sequence numbers + SSRC but
+        // keeps our payload-clock timestamp, so both packets of the event
+        // share one RTP timestamp (RFC 4733 §2.5) and occupy sequence numbers
+        // on the audio timeline.
+        timeline.write_control(&mut start);
+        timeline.write_control(&mut end);
+
+        self.pc.send_raw_rtp(start).await?;
+        self.pc.send_raw_rtp(end).await?;
+
         self.stats.inc_tx_dtmf();
         self.dtmf_notify.notify("tx", digit, true);
         info!("[DTMF] Sent digit '{}' (event={})", digit, event);
@@ -942,7 +949,7 @@ impl MediaSession {
         Some((
             sender.ssrc(),
             sender.next_sequence_number(),
-            sender.last_rtp_timestamp(),
+            sender.timeline().timestamp(),
         ))
     }
 
@@ -3573,23 +3580,19 @@ a=sendrecv\r\n";
         let (start, end) = build_dtmf_frames(event, 101, 48000, ts);
 
         // RFC 4733: both packets of one event share the same timestamp.
-        assert_eq!(start.rtp_timestamp, ts);
-        assert_eq!(end.rtp_timestamp, ts);
-
-        // The timestamp/clock must follow the negotiated telephone-event rate.
-        assert_eq!(start.clock_rate, 48000);
-        assert_eq!(end.clock_rate, 48000);
+        assert_eq!(start.header.timestamp, ts);
+        assert_eq!(end.header.timestamp, ts);
 
         // Payload type must be the negotiated telephone-event PT, and only the
         // start packet sets the marker bit.
-        assert_eq!(start.payload_type, Some(101));
-        assert_eq!(end.payload_type, Some(101));
-        assert!(start.marker);
-        assert!(!end.marker);
+        assert_eq!(start.header.payload_type, 101);
+        assert_eq!(end.header.payload_type, 101);
+        assert!(start.header.marker);
+        assert!(!end.header.marker);
 
         // Round-trip: same digit, start then end.
-        let s = dtmf::decode_dtmf(&start.data).expect("decode start");
-        let e = dtmf::decode_dtmf(&end.data).expect("decode end");
+        let s = dtmf::decode_dtmf(&start.payload).expect("decode start");
+        let e = dtmf::decode_dtmf(&end.payload).expect("decode end");
         assert_eq!(s.event, event);
         assert!(!s.end);
         assert_eq!(e.event, event);
@@ -3602,42 +3605,10 @@ a=sendrecv\r\n";
     fn test_build_dtmf_frames_8k_duration() {
         let event = dtmf::digit_to_event('#').unwrap();
         let (start, end) = build_dtmf_frames(event, 101, 8000, 1000);
-        assert_eq!(start.rtp_timestamp, 1000);
-        assert_eq!(end.rtp_timestamp, 1000);
-        assert_eq!(end.clock_rate, 8000);
-        let e = dtmf::decode_dtmf(&end.data).unwrap();
+        assert_eq!(start.header.timestamp, 1000);
+        assert_eq!(end.header.timestamp, 1000);
+        let e = dtmf::decode_dtmf(&end.payload).unwrap();
         assert_eq!(e.duration, 480, "60ms @ 8kHz must stay 480");
-    }
-
-    #[test]
-    fn test_send_dtmf_peeks_next_audio_grid_without_overshoot() {
-        // Playback marks the *next* audio frame's timestamp right after
-        // enqueuing the current frame (T). DTMF must reuse that grid slot
-        // (T + 160) rather than adding wall-clock elapsed time on top of it
-        // (T + 160 + elapsed), which would make the following audio packet
-        // (T + 160) step backwards in Wireshark's RTP analysis.
-        let state = Arc::new(std::sync::Mutex::new(None));
-        let sent_ts: u32 = 7_000_000;
-        let next_ts = sent_ts.wrapping_add(160);
-        session_rtp_ts_mark(&state, next_ts);
-
-        let dtmf_ts = session_rtp_ts_peek(&state);
-        assert_eq!(
-            dtmf_ts, next_ts,
-            "DTMF must sit exactly on the next audio grid"
-        );
-
-        // The next audio frame carries `next_ts` as well: no backward step.
-        assert_eq!(next_ts.wrapping_sub(dtmf_ts), 0);
-
-        // A fresh playback session still advances across the real idle gap.
-        let started = session_rtp_ts_start(&state, 8000);
-        assert!(
-            started.wrapping_sub(next_ts) < 160,
-            "session start should continue, not jump: {} vs {}",
-            started,
-            next_ts
-        );
     }
 
     #[test]
