@@ -1166,12 +1166,7 @@ impl SipBot {
             } else {
                 "ws"
             };
-            let default_port = if transport == Transport::Wss { 443 } else { 80 };
-            self.account.proxy = Some(if port == default_port {
-                format!("{};transport={}", host, transport_param)
-            } else {
-                format!("{}:{};transport={}", host, port, transport_param)
-            });
+            self.account.proxy = Some(ws_proxy_uri(&host, port, transport));
 
             // WS transport implies WebRTC mode
             self.account.webrtc_enabled = Some(true);
@@ -3500,6 +3495,25 @@ fn generate_random_string() -> String {
 ///
 /// Default port: 443 for wss, 80 for ws.
 /// Default path: "/ws".
+/// The `proxy` URI (with `;transport=`) for a WebSocket-transport account.
+/// Default ports (443 for wss, 80 for ws) are OMITTED: a ":443" in the
+/// Request-URI leaks into the REGISTER To header and the digest realm, making
+/// the locator identity "user@realm:443" — the dialplan then looks up
+/// "user@realm" (no port) and never finds the registration.
+fn ws_proxy_uri(host: &str, port: u16, transport: Transport) -> String {
+    let transport_param = if transport == Transport::Wss {
+        "wss"
+    } else {
+        "ws"
+    };
+    let default_port = if transport == Transport::Wss { 443 } else { 80 };
+    if port == default_port {
+        format!("{};transport={}", host, transport_param)
+    } else {
+        format!("{}:{};transport={}", host, port, transport_param)
+    }
+}
+
 fn parse_ws_url(url: &str) -> Result<(Transport, String, u16, String)> {
     let url = url.trim();
     let (scheme, rest) = url
@@ -3540,6 +3554,43 @@ fn parse_ws_url(url: &str) -> Result<(Transport, String, u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn test_ws_proxy_uri_omits_default_ports() {
+        use rsipstack::sip::Transport;
+        assert_eq!(
+            ws_proxy_uri("pbx.example.com", 443, Transport::Wss),
+            "pbx.example.com;transport=wss",
+            "wss default port 443 must be omitted (realm leak)"
+        );
+        assert_eq!(
+            ws_proxy_uri("pbx.example.com", 80, Transport::Ws),
+            "pbx.example.com;transport=ws",
+            "ws default port 80 must be omitted"
+        );
+        assert_eq!(
+            ws_proxy_uri("pbx.example.com", 8443, Transport::Wss),
+            "pbx.example.com:8443;transport=wss",
+            "non-default ports must be kept"
+        );
+        assert_eq!(
+            ws_proxy_uri("127.0.0.1", 8080, Transport::Ws),
+            "127.0.0.1:8080;transport=ws"
+        );
+    }
+
+    #[test]
+    fn test_parse_ws_url_defaults_and_paths() {
+        let (transport, host, port, path) = parse_ws_url("wss://pbx.example.com").unwrap();
+        assert_eq!((transport, host.as_str(), port, path.as_str()), (Transport::Wss, "pbx.example.com", 443, "/ws"));
+        let (transport, host, port, path) = parse_ws_url("ws://pbx.example.com").unwrap();
+        assert_eq!((transport, host.as_str(), port, path.as_str()), (Transport::Ws, "pbx.example.com", 80, "/ws"));
+        let (transport, host, port, path) = parse_ws_url("wss://pbx.example.com:8443/agent").unwrap();
+        assert_eq!((transport, host.as_str(), port, path.as_str()), (Transport::Wss, "pbx.example.com", 8443, "/agent"));
+        assert!(parse_ws_url("ftp://pbx.example.com").is_err(), "non-ws scheme must be rejected");
+        assert!(parse_ws_url("pbx.example.com").is_err(), "missing :// must be rejected");
+    }
 
     #[test]
     fn test_normalize_sip_addr() {
