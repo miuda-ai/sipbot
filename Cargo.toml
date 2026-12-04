@@ -10,6 +10,11 @@ keywords = ["rtp", "srtp", "sip", "cli"]
 categories = ["network-programming"]
 license = "MIT"
 
+# Keep the published tarball small: crates.io uploads time out (HTTP 408) on
+# constrained uplinks. screenshots/ is README decoration; music.wav is not
+# compiled into the binary (play.wav/ringing.wav are include_bytes! and stay).
+exclude = ["screenshots/", "wavs/music.wav"]
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
