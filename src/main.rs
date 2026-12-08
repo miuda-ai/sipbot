@@ -133,6 +133,15 @@ enum Commands {
         /// Delay in seconds before the REFER is sent (default 1)
         #[arg(long, default_value = "1")]
         refer_delay: u64,
+        /// Send an in-dialog UPDATE every N seconds after answer
+        /// (session-refresh / rolling-handover probe: a swallowed UPDATE
+        /// means the handover lost in-dialog signaling)
+        #[arg(long)]
+        update_interval: Option<u64>,
+        /// Hang up when an UPDATE gets no final response (mimic JsSIP
+        /// terminate-on-refresh-timeout)
+        #[arg(long)]
+        update_fatal: bool,
     },
     /// Wait for incoming calls
     Wait {
@@ -722,6 +731,15 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
+    let (update_interval_override, update_fatal_override) = match &args.command {
+        Commands::Call {
+            update_interval,
+            update_fatal,
+            ..
+        } => (*update_interval, *update_fatal),
+        _ => (None, false),
+    };
+
     let mut handles = vec![];
     let mut abort_handles = vec![];
     // Hoist the global --ws-url patch BEFORE global_config is cloned: the
@@ -901,6 +919,13 @@ async fn main() -> Result<()> {
 
         if let Some(info_flows) = &info_flows_override {
             account.info_flows = Some(info_flows.clone());
+        }
+
+        if let Some(secs) = update_interval_override {
+            account.update_interval_secs = Some(secs);
+        }
+        if update_fatal_override {
+            account.update_fatal = true;
         }
 
         if let Some(code) = refer_reject_override {

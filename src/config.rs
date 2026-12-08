@@ -350,6 +350,16 @@ pub struct AccountConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refer_delay_secs: Option<u64>,
 
+    /// Send an in-dialog UPDATE every N seconds after answer (session
+    /// refresh; rolling-handover probe: a swallowed UPDATE means the
+    /// handover lost in-dialog signaling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_interval_secs: Option<u64>,
+    /// Hang up the call when an UPDATE gets no final response (mimics
+    /// JsSIP terminate-on-refresh-timeout behavior).
+    #[serde(default)]
+    pub update_fatal: bool,
+
     // Audio quality analysis configuration
     pub audio_quality: Option<AudioQualityConfig>,
 

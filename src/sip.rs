@@ -946,6 +946,86 @@ impl CallRunner {
             }
         };
 
+        let update_interval = self
+            .account
+            .update_interval_secs
+            .map(std::time::Duration::from_secs);
+        let update_fatal = self.account.update_fatal;
+        let update_dialog = dialog.clone();
+        let update_username = self.account.username.clone();
+        let update_cancel = self.cancel_token.clone();
+        let update_future = async move {
+            let Some(interval) = update_interval else {
+                return;
+            };
+            info!(
+                "[{}] UPDATE probe: every {:?} (fatal={})",
+                update_username, interval, update_fatal
+            );
+            let mut n = 0u32;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = update_cancel.cancelled() => {
+                        info!("[{}] UPDATE probe cancelled", update_username);
+                        return;
+                    }
+                }
+                n += 1;
+                let started = std::time::Instant::now();
+                match update_dialog.request(rsipstack::sip::Method::Update, None, None).await {
+                    Ok(Some(resp)) => {
+                        let code = resp.status_code();
+                        if code.kind() == rsipstack::rsip::status_code::StatusCodeKind::Successful
+                        {
+                            info!(
+                                "[{}] UPDATE #{} OK ({} ms)",
+                                update_username,
+                                n,
+                                started.elapsed().as_millis()
+                            );
+                        } else {
+                            // Non-2xx (incl. the client transaction's own
+                            // Timer-F 408 for a swallowed request): the
+                            // refresh failed — same failure class as the
+                            // rolling-handover in-dialog loss.
+                            warn!(
+                                "[{}] UPDATE #{} got {} ({} ms){}",
+                                update_username,
+                                n,
+                                code,
+                                started.elapsed().as_millis(),
+                                if update_fatal { " — hanging up" } else { "" }
+                            );
+                            if update_fatal {
+                                let _ = update_dialog.hangup().await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // No final response within the transaction timer
+                        // (Timer F 32s): the request was swallowed — the
+                        // rolling-handover in-dialog loss signature.
+                        warn!(
+                            "[{}] UPDATE #{} NO RESPONSE after {} ms{}",
+                            update_username,
+                            n,
+                            started.elapsed().as_millis(),
+                            if update_fatal { " — hanging up" } else { "" }
+                        );
+                        if update_fatal {
+                            let _ = update_dialog.hangup().await;
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[{}] UPDATE #{} error {:?}", update_username, n, e);
+                    }
+                }
+            }
+        };
+
         if let Some(secs) = hangup_secs {
             info!(
                 "[{}] Call established. Waiting for {} seconds (or Ctrl-C) before hanging up...",
@@ -958,6 +1038,7 @@ impl CallRunner {
             let refer_handle = tokio::spawn(refer_future);
             let refer_to_handle = tokio::spawn(refer_to_future);
             let info_handle = tokio::spawn(info_future);
+            let update_handle = tokio::spawn(update_future);
 
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(secs)) => {
@@ -970,6 +1051,7 @@ impl CallRunner {
                     refer_handle.abort();
                     refer_to_handle.abort();
                     info_handle.abort();
+                    update_handle.abort();
                     return Ok(());
                 }
                 _ = self.cancel_token.cancelled() => {
@@ -982,6 +1064,7 @@ impl CallRunner {
             refer_handle.abort();
             refer_to_handle.abort();
             info_handle.abort();
+            update_handle.abort();
         } else {
             info!(
                 "[{}] Call established. Waiting for playback to hang up...",
@@ -992,6 +1075,7 @@ impl CallRunner {
             let refer_handle = tokio::spawn(refer_future);
             let refer_to_handle = tokio::spawn(refer_to_future);
             let info_handle = tokio::spawn(info_future);
+            let update_handle = tokio::spawn(update_future);
             tokio::select! {
                 _ = play_future => {
                     info!("[{}] Playback finished.", self.account.username);
@@ -1002,6 +1086,7 @@ impl CallRunner {
                     refer_handle.abort();
                     refer_to_handle.abort();
                     info_handle.abort();
+                    update_handle.abort();
                     return Ok(());
                 }
                 _ = self.cancel_token.cancelled() => {
@@ -1013,6 +1098,7 @@ impl CallRunner {
             refer_handle.abort();
             refer_to_handle.abort();
             info_handle.abort();
+            update_handle.abort();
         }
 
         info!("[{}] Sending BYE...", self.account.username);
