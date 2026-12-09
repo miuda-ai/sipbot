@@ -28,6 +28,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
+/// ICE servers injected from the bot config (TURN/STUN). Set once at
+/// startup by main; consulted wherever a WebRTC PeerConnection is built.
+static CFG_ICE_SERVERS: std::sync::OnceLock<Option<(Vec<String>, Option<String>, Option<String>)>> = std::sync::OnceLock::new();
+pub fn set_configured_ice_servers(cfg: Option<(Vec<String>, Option<String>, Option<String>)>) {
+    let _ = CFG_ICE_SERVERS.set(cfg);
+}
+fn configured_ice_servers() -> Option<(Vec<String>, Option<String>, Option<String>)> {
+    CFG_ICE_SERVERS.get().cloned().flatten()
+}
+fn apply_ice_servers(config: &mut rustrtc::config::RtcConfiguration) {
+    if let Some((urls, user, cred)) = configured_ice_servers() {
+        config.ice_servers = vec![rustrtc::config::IceServer {
+            urls,
+            username: user,
+            credential: cred,
+            ..Default::default()
+        }];
+    } else {
+        config.ice_servers = vec![];
+    }
+}
 use tracing::{debug, error, info, warn};
 
 fn new_resampler(input_rate: usize, output_rate: usize) -> Option<Resampler<'static>> {
@@ -579,7 +600,7 @@ impl MediaSession {
         };
 
         config.rtcp_mux_policy = RtcpMuxPolicy::Negotiate;
-        config.ice_servers = vec![]; // No STUN/TURN servers
+        apply_ice_servers(&mut config); // No STUN/TURN servers
         config.media_capabilities = Some(MediaCapabilities {
             audio: audio_caps,
             video: vec![],
@@ -781,7 +802,7 @@ impl MediaSession {
         };
         config.rtcp_mux_policy = RtcpMuxPolicy::Negotiate;
         // config.bundle_policy = BundlePolicy::MaxBundle;
-        config.ice_servers = vec![];
+        apply_ice_servers(&mut config);
         config.media_capabilities = Some(MediaCapabilities {
             audio: audio_caps,
             video: vec![],

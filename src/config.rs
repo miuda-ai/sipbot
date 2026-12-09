@@ -56,6 +56,11 @@ pub struct Config {
     pub addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_ip: Option<String>,
+    /// TURN/STUN servers for the WebRTC ICE agent, e.g. ["turn:host:3478"].
+    /// Empty/absent keeps the legacy behavior (host candidates only).
+    pub ice_servers: Option<Vec<String>>,
+    pub turn_username: Option<String>,
+    pub turn_credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorders: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -280,6 +280,9 @@ async fn main() -> Result<()> {
                     outbound_profiles: Vec::new(),
                     records_dir: None,
                     external_ip: None,
+                    ice_servers: None,
+                    turn_username: None,
+                    turn_credential: None,
                     recorders: None,
                     ws_url: None,
                     tls_ca: args.tls_ca.clone(),
@@ -309,6 +312,9 @@ async fn main() -> Result<()> {
                     outbound_profiles: Vec::new(),
                     records_dir: None,
                     external_ip: None,
+                    ice_servers: None,
+                    turn_username: None,
+                    turn_credential: None,
                     recorders: None,
                     ws_url: None,
                     tls_ca: args.tls_ca.clone(),
@@ -404,6 +410,9 @@ async fn main() -> Result<()> {
                     outbound_profiles: Vec::new(),
                     records_dir: None,
                     external_ip: None,
+                    ice_servers: None,
+                    turn_username: None,
+                    turn_credential: None,
                     recorders: None,
                     ws_url: None,
                     tls_ca: args.tls_ca.clone(),
@@ -436,6 +445,15 @@ async fn main() -> Result<()> {
             }
         }
     };
+
+    // Inject configured ICE servers (TURN/STUN) for WebRTC sessions.
+    if config.ice_servers.is_some() {
+        sipbot::media::set_configured_ice_servers(Some((
+            config.ice_servers.clone().unwrap_or_default(),
+            config.turn_username.clone(),
+            config.turn_credential.clone(),
+        )));
+    }
 
     if let Some(external_ip) = args.external {
         config.external_ip = Some(external_ip);
